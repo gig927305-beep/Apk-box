@@ -1,0 +1,513 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Create Android project
+        run: |
+          mkdir -p app/src/main/java/com/example/myapp
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ApkBox"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.myapp"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.myapp"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="APK Box"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/myapp/MainActivity.kt <<'KOTLIN_END'
+          /*
+           * ВЕРСИЯ ДЛЯ CODEASSIST: только стандартный Android, без Compose, androidx и Material-библиотеки.
+           * Внешний вид Material 3 нарисован вручную (настоящие кнопки, карточки, тёмная тема).
+           *
+           * Что сделать в проекте:
+           * 1) Строка package ниже должна совпадать с вашим проектом (у вас com.example.myapp).
+           * 2) Класс должен называться так же, как в манифесте (.MainActivity).
+           * 3) В AndroidManifest.xml:
+           *    - перед <application> добавьте:
+           *        <queries><intent>
+           *          <action android:name="android.intent.action.MAIN" />
+           *          <category android:name="android.intent.category.LAUNCHER" />
+           *        </intent></queries>
+           *    - у <application> поставьте:
+           *        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+           * 4) Никаких зависимостей добавлять не нужно.
+           */
+          package com.example.myapp
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.res.ColorStateList
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.graphics.drawable.Drawable
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.RippleDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.*
+          import java.io.File
+          import java.util.Collections
+          import java.util.zip.ZipFile
+          import kotlin.concurrent.thread
+
+          /* ---------- Данные и логика ---------- */
+
+          data class AppItem(val label: String, val pkg: String, val icon: Drawable)
+
+          data class ApkInfo(
+              val label: String, val pkg: String, val icon: Drawable?, val size: Long, val path: String,
+              val info: List<Pair<String, String>>,
+              val permissions: List<String>, val activities: List<String>, val services: List<String>,
+              val receivers: List<String>, val providers: List<String>,
+              val files: List<Pair<String, Long>>,
+          )
+
+          data class Row(val text: String, val sub: String? = null, val header: Boolean = false)
+
+          fun fmtSize(b: Long): String = when {
+              b >= 1048576 -> String.format("%.1f МБ", b / 1048576.0)
+              b >= 1024 -> String.format("%.1f КБ", b / 1024.0)
+              else -> "$b Б"
+          }
+
+          fun loadApps(ctx: Context): List<AppItem> {
+              val pm = ctx.packageManager
+              val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+              val list = ArrayList<AppItem>()
+              for (r in pm.queryIntentActivities(i, 0)) {
+                  list.add(AppItem(r.loadLabel(pm).toString(), r.activityInfo.packageName, r.loadIcon(pm)))
+              }
+              return list.distinctBy { it.pkg }.sortedBy { it.label.lowercase() }
+          }
+
+          @Suppress("DEPRECATION")
+          fun readApk(ctx: Context, uri: Uri): ApkInfo {
+              val file = File(ctx.cacheDir, "apk_" + System.nanoTime() + ".apk")
+              try {
+                  val input = ctx.contentResolver.openInputStream(uri) ?: throw Exception("Нет доступа")
+                  input.use { inp -> file.outputStream().use { out -> inp.copyTo(out) } }
+                  val pm = ctx.packageManager
+                  val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
+                      PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS or PackageManager.GET_PERMISSIONS
+                  val pi = pm.getPackageArchiveInfo(file.absolutePath, flags) ?: throw Exception("Не APK")
+                  val ai = pi.applicationInfo ?: throw Exception("Не APK")
+                  ai.sourceDir = file.absolutePath
+                  ai.publicSourceDir = file.absolutePath
+
+                  val zip = ZipFile(file)
+                  val files = ArrayList<Pair<String, Long>>()
+                  for (e in Collections.list(zip.entries())) if (!e.isDirectory) files.add(Pair(e.name, e.size))
+                  zip.close()
+                  files.sortBy { it.first }
+
+                  val label = ai.loadLabel(pm).toString()
+                  val code = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+                  return ApkInfo(
+                      label, pi.packageName, ai.loadIcon(pm), file.length(), file.absolutePath,
+                      listOf(
+                          Pair("Название", label), Pair("Пакет", pi.packageName),
+                          Pair("Версия", pi.versionName ?: "—"), Pair("Код версии", code.toString()),
+                          Pair("Min SDK", ai.minSdkVersion.toString()), Pair("Target SDK", ai.targetSdkVersion.toString()),
+                          Pair("Размер", fmtSize(file.length())), Pair("Файлов внутри", files.size.toString()),
+                      ),
+                      (pi.requestedPermissions?.toList() ?: emptyList()),
+                      (pi.activities?.map { it.name } ?: emptyList()),
+                      (pi.services?.map { it.name } ?: emptyList()),
+                      (pi.receivers?.map { it.name } ?: emptyList()),
+                      (pi.providers?.map { it.name } ?: emptyList()),
+                      files,
+                  )
+              } catch (e: Exception) {
+                  file.delete()
+                  throw e
+              }
+          }
+
+          /* ---------- Интерфейс в стиле Material 3 ---------- */
+
+          class MainActivity : Activity() {
+              private val apks = ArrayList<ApkInfo>()
+              private var apps = listOf<AppItem>()
+              private var opened: ApkInfo? = null
+              private var tab = 0
+              private var section = 0
+              private lateinit var content: FrameLayout
+              private lateinit var tabsHolder: FrameLayout
+
+              // палитра Material 3 (светлая / тёмная)
+              private val dark: Boolean
+                  get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+              private fun pick(l: Long, d: Long) = (if (dark) d else l).toInt()
+              private val cBg get() = pick(0xFFFEF7FF, 0xFF141218)
+              private val cCard get() = pick(0xFFF3EDF7, 0xFF211F26)
+              private val cPrimary get() = pick(0xFF6750A4, 0xFFD0BCFF)
+              private val cOnPrimary get() = pick(0xFFFFFFFF, 0xFF381E72)
+              private val cTonal get() = pick(0xFFE8DEF8, 0xFF4A4458)
+              private val cOnTonal get() = pick(0xFF1D192B, 0xFFE8DEF8)
+              private val cText get() = pick(0xFF1D1B20, 0xFFE6E0E9)
+              private val cText2 get() = pick(0xFF49454F, 0xFFCAC4D0)
+              private val cOutline get() = pick(0xFF79747E, 0xFF938F99)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  content = FrameLayout(this)
+                  tabsHolder = FrameLayout(this)
+
+                  val title = tv("APK Box", 24f, cText).apply { layoutParams = lp(-1, -2, 0f, 16) }
+                  tabsHolder.layoutParams = lp(-1, -2, 0f, 0)
+                  content.layoutParams = lp(-1, 0, 1f)
+
+                  val root = col(title, tabsHolder, content)
+                  root.setBackgroundColor(cBg)
+                  root.fitsSystemWindows = true
+                  setContentView(root)
+                  render()
+                  thread {
+                      val l = loadApps(this)
+                      runOnUiThread { apps = l; render() }
+                  }
+              }
+
+              private fun render() {
+                  tabsHolder.removeAllViews()
+                  tabsHolder.addView(
+                      tabs(listOf("Приложения", "APK"), tab) { tab = it; opened = null; render() },
+                      FrameLayout.LayoutParams(-2, -2).apply { setMargins(dp(16), 0, dp(16), dp(8)) }
+                  )
+                  content.removeAllViews()
+                  val o = opened
+                  content.addView(
+                      when {
+                          tab == 0 -> appsView()
+                          o != null -> detailsView(o)
+                          else -> apkView()
+                      }
+                  )
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onBackPressed() {
+                  if (opened != null) { opened = null; render() } else super.onBackPressed()
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val uri = data?.data
+                  if (requestCode == 1 && resultCode == RESULT_OK && uri != null) addApk(uri)
+              }
+
+              @Suppress("DEPRECATION")
+              private fun pickApk() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "*/*"
+                  startActivityForResult(i, 1)
+              }
+
+              private fun addApk(uri: Uri) {
+                  thread {
+                      try {
+                          val a = readApk(this, uri)
+                          runOnUiThread { apks.add(0, a); render() }
+                      } catch (e: Exception) {
+                          runOnUiThread { Toast.makeText(this, "Не удалось прочитать APK", Toast.LENGTH_LONG).show() }
+                      }
+                  }
+              }
+
+              /* --- экраны --- */
+
+              private fun appsView(): View {
+                  val shown = ArrayList(apps)
+                  val list = listView(shown) { appRow(it) }.apply { layoutParams = lp(-1, 0, 1f) }
+                  val search = EditText(this).apply {
+                      hint = "Поиск"
+                      isSingleLine = true
+                      setTextColor(cText)
+                      setHintTextColor(cText2)
+                      setPadding(dp(20), dp(12), dp(20), dp(12))
+                      background = shape(Color.TRANSPARENT, cOutline, 28)
+                      layoutParams = lp(-1, -2, 0f, 16)
+                      addTextChangedListener(object : TextWatcher {
+                          override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                          override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                          override fun afterTextChanged(s: Editable?) {
+                              val q = s.toString()
+                              shown.clear()
+                              shown.addAll(apps.filter { it.label.contains(q, true) || it.pkg.contains(q, true) })
+                              (list.adapter as BaseAdapter).notifyDataSetChanged()
+                          }
+                      })
+                  }
+                  return col(search, list)
+              }
+
+              private fun apkView(): View {
+                  val add = btn("Добавить APK", 0) { pickApk() }.apply { layoutParams = lp(-1, -2, 0f, 16) }
+                  val body: View = if (apks.isEmpty())
+                      tv("Добавьте APK, чтобы посмотреть, что внутри", 16f, cText2)
+                          .apply { gravity = Gravity.CENTER; layoutParams = lp(-1, 0, 1f, 32) }
+                  else listView(apks) { apkRow(it) }.apply { layoutParams = lp(-1, 0, 1f) }
+                  return col(add, body)
+              }
+
+              private fun detailsView(a: ApkInfo): View {
+                  val backBtn = btn("Назад", 2) { opened = null; render() }.apply { layoutParams = lp(-2, -2, 0f, 12) }
+                  val name = tv(a.label, 20f, cText).apply {
+                      layoutParams = lp(-1, -2, 0f, 16); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                  }
+                  val chips = tabs(listOf("Инфо", "Разрешения", "Компоненты", "Файлы"), section) { section = it; render() }
+                  val hs = HorizontalScrollView(this).apply {
+                      isHorizontalScrollBarEnabled = false
+                      addView(chips)
+                      layoutParams = lp(-1, -2, 0f, 12)
+                  }
+                  val rows: List<Row> = when (section) {
+                      0 -> a.info.map { Row(it.second, it.first) }
+                      1 -> group("Разрешения", a.permissions)
+                      2 -> group("Activity", a.activities) + group("Services", a.services) +
+                          group("Receivers", a.receivers) + group("Providers", a.providers)
+                      else -> a.files.map { Row(it.first, fmtSize(it.second)) }
+                  }
+                  val list = listView(rows) { lineView(it) }.apply { layoutParams = lp(-1, 0, 1f) }
+                  return col(backBtn, name, hs, list)
+              }
+
+              private fun group(t: String, l: List<String>): List<Row> {
+                  val out = ArrayList<Row>()
+                  out.add(Row(t + " (" + l.size + ")", header = true))
+                  if (l.isEmpty()) out.add(Row("Пусто")) else l.forEach { out.add(Row(it)) }
+                  return out
+              }
+
+              /* --- строки списков --- */
+
+              private fun appRow(a: AppItem): View {
+                  val buttons = buttonsRow(
+                      btn("Инфо", 2) {
+                          startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", a.pkg, null)))
+                      },
+                      btn("Запуск", 1) {
+                          val i = packageManager.getLaunchIntentForPackage(a.pkg)
+                          if (i != null) startActivity(i)
+                          else Toast.makeText(this, "Это приложение нельзя запустить", Toast.LENGTH_SHORT).show()
+                      },
+                  )
+                  return wrap(card(col(head(a.icon, a.label, a.pkg), buttons)))
+              }
+
+              private fun apkRow(a: ApkInfo): View {
+                  val buttons = buttonsRow(
+                      btn("Убрать", 2) { File(a.path).delete(); apks.remove(a); render() },
+                      btn("Внутри", 1) { opened = a; section = 0; render() },
+                  )
+                  return wrap(card(col(head(a.icon, a.label, a.pkg + " · " + fmtSize(a.size)), buttons)))
+              }
+
+              private fun lineView(r: Row): View {
+                  if (r.header) return tv(r.text, 14f, cPrimary).apply { setPadding(0, dp(12), 0, dp(4)) }
+                  val c = col().apply { setPadding(dp(14), dp(10), dp(14), dp(10)) }
+                  if (r.sub != null) c.addView(tv(r.sub, 12f, cText2))
+                  c.addView(tv(r.text, 14f, cText))
+                  return wrap(card(c))
+              }
+
+              /* --- помощники --- */
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun lp(w: Int, h: Int, wt: Float = 0f, m: Int = 0) =
+                  LinearLayout.LayoutParams(w, h, wt).apply { setMargins(dp(m), dp(m), dp(m), dp(m)) }
+
+              private fun col(vararg v: View): LinearLayout {
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  v.forEach { l.addView(it) }
+                  return l
+              }
+
+              private fun tv(t: String, size: Float, color: Int) = TextView(this).apply {
+                  text = t; textSize = size; setTextColor(color)
+              }
+
+              private fun shape(fill: Int, stroke: Int = 0, r: Int = 100) = GradientDrawable().apply {
+                  cornerRadius = dp(r).toFloat()
+                  setColor(fill)
+                  if (stroke != 0) setStroke(dp(1), stroke)
+              }
+
+              // kind: 0 - залитая, 1 - тональная, 2 - с обводкой
+              private fun btn(t: String, kind: Int = 0, click: () -> Unit = {}): Button {
+                  val fill: Int; val fg: Int; val stroke: Int
+                  when (kind) {
+                      0 -> { fill = cPrimary; fg = cOnPrimary; stroke = 0 }
+                      1 -> { fill = cTonal; fg = cOnTonal; stroke = 0 }
+                      else -> { fill = Color.TRANSPARENT; fg = cPrimary; stroke = cOutline }
+                  }
+                  return Button(this).apply {
+                  text = t
+                      isAllCaps = false
+                      textSize = 14f
+                      setTextColor(fg)
+                      stateListAnimator = null
+                      minHeight = dp(40); minimumHeight = dp(40); minWidth = 0; minimumWidth = 0
+                      setPadding(dp(20), 0, dp(20), 0)
+                      background = RippleDrawable(
+                          ColorStateList.valueOf((fg and 0x00FFFFFF) or 0x33000000), shape(fill, stroke), null
+                      )
+                      setOnClickListener { click() }
+                  }
+              }
+
+              private fun tabs(names: List<String>, sel: Int, onSel: (Int) -> Unit): LinearLayout {
+                  val row = LinearLayout(this)
+                  names.forEachIndexed { i, n ->
+                      val b = btn(n, if (i == sel) 1 else 2) { if (i != sel) onSel(i) }
+                      b.layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) }
+                      row.addView(b)
+                  }
+                  return row
+              }
+
+              private fun card(inner: LinearLayout): View {
+                  inner.background = shape(cCard, 0, 16)
+                  if (inner.paddingLeft == 0) inner.setPadding(dp(12), dp(12), dp(12), dp(8))
+                  return inner
+              }
+
+              private fun wrap(v: View) = FrameLayout(this).apply {
+                  setPadding(0, dp(4), 0, dp(4))
+                  addView(v, FrameLayout.LayoutParams(-1, -2))
+              }
+
+              private fun head(icon: Drawable?, title: String, sub: String): View {
+                  val img = ImageView(this).apply {
+                      setImageDrawable(icon)
+                      layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                  }
+                  val texts = col(
+                      tv(title, 16f, cText).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END },
+                      tv(sub, 12f, cText2).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END },
+                  ).apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(12) } }
+                  return LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      addView(img); addView(texts)
+                  }
+              }
+
+              private fun buttonsRow(vararg b: Button): LinearLayout {
+                  val l = LinearLayout(this)
+                  l.gravity = Gravity.END
+                  l.setPadding(0, dp(8), 0, 0)
+                  b.forEach { it.layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) }; l.addView(it) }
+                  return l
+              }
+
+              private fun <T> listView(items: List<T>, row: (T) -> View): ListView {
+                  val lv = ListView(this)
+                  lv.divider = null
+                  lv.dividerHeight = 0
+                  lv.clipToPadding = false
+                  lv.setPadding(dp(16), dp(4), dp(16), dp(16))
+                  lv.adapter = object : BaseAdapter() {
+                      override fun getCount() = items.size
+                      override fun getItem(p: Int): Any? = items[p]
+                      override fun getItemId(p: Int) = p.toLong()
+                      override fun getView(p: Int, c: View?, parent: ViewGroup?): View = row(items[p])
+                  }
+                  return lv
+              }
+          }
+          KOTLIN_END
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApkBox
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
